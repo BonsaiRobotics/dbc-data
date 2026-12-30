@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+* Adds `<signal>_checked()` for messages the DBC marks as J1939 (`VFrameFormat` is `J1939PG`, per message or as the file default). It returns the value, or a generated `SignalError` when an unsigned 8, 16 or 32-bit signal holds a J1939 status code: `0xFE..` is an error and `0xFF..` is not available. The raw value is checked before scaling.
 * Adds `DBC_VERSION`, the DBC's `VERSION` string: an associated constant of the derived struct, or a module constant from `dbc_all!`.
 * Fixes a stale build after a DBC-only edit: the generated code now includes the DBC's bytes, so the compiler tracks the file and a change rebuilds the crate.
 * Adds `dbc_all!("path.dbc")`, which generates a type for every message and value table in a DBC file. The derive generates only what a struct field names, which is what an embedded target wants; use this when the DBC already is the list and repeating it in Rust would be a second place to keep in step.

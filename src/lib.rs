@@ -89,7 +89,17 @@
 //! * `DBC_VERSION: &str`, the `VERSION` line of the DBC: an associated
 //!   constant of the derived struct, or a module constant from `dbc_all!`
 //! * A DBC edit rebuilds the crate that uses it
+//! * `<signal>_checked()` for J1939 messages (see below)
 //! * Encode signals into PDU (all alignments and byte orders)
+//!
+//! # J1939 status codes
+//! J1939 keeps the top of each raw range for status codes: `0xFE` / `0xFF`
+//! for one byte, `0xFE00..` / `0xFF00..` for two bytes, and
+//! `0xFE000000..` / `0xFF000000..` for four bytes. For a message the DBC marks
+//! as J1939 (`VFrameFormat` is `J1939PG`), each unsigned 8, 16 or 32-bit
+//! signal gets `<signal>_checked()`. It returns the decoded value, or a
+//! `SignalError` that says the sender reported an error or no value. The
+//! macro generates `SignalError` once, in the module of the expansion.
 //!
 //! # TODO
 //! * Generate dispatcher for decoding based on ID (including ranges)
@@ -238,6 +248,8 @@ struct MessageInfo<'a> {
     /// named by. Empty when nothing named it — see [`DeriveData::all`].
     attrs: &'a [Attribute],
     cycle_time: Option<usize>,
+    /// The DBC marks the message as J1939 (`VFrameFormat` is `J1939PG`).
+    j1939: bool,
 }
 
 /// Filter signals based on #[dbc_signals] list
@@ -569,6 +581,39 @@ impl<'a> SignalInfo<'a> {
     fn is_float(&self) -> bool {
         self.scale != 1.0
     }
+
+    /// `<signal>_checked()` for an unsigned 8, 16 or 32-bit J1939 signal.
+    fn gen_checked(&self) -> Option<TokenStream> {
+        if self.signed || !matches!(self.width, 8 | 16 | 32) {
+            return None;
+        }
+        let name = &self.ident;
+        let ntype = &self.ntype;
+        let checked = Ident::new(&format!("{name}_checked"), name.span());
+        // The field holds the decoded value. Undo scale and offset to get
+        // the raw value back. `as` rounds toward zero, so add 0.5 first.
+        let raw = if self.is_float() {
+            let scale = self.scale;
+            let offset = *self.signal.offset() as f32;
+            quote! { (((self.#name - #offset) / #scale) + 0.5) as u32 }
+        } else {
+            quote! { self.#name as u32 }
+        };
+        let shift = (self.width - 8) as u32;
+        let doc = format!(
+            "`{name}`, or the J1939 status code the sender put in its place."
+        );
+        Some(quote! {
+            #[doc = #doc]
+            pub fn #checked(&self) -> Result<#ntype, SignalError> {
+                match (#raw) >> #shift {
+                    0xFE => Err(SignalError::Error),
+                    0xFF => Err(SignalError::NotAvailable),
+                    _ => Ok(self.#name),
+                }
+            }
+        })
+    }
 }
 
 impl<'a> MessageInfo<'a> {
@@ -593,6 +638,7 @@ impl<'a> MessageInfo<'a> {
             ident,
             attrs,
             cycle_time: Self::cycle_time(dbc, id),
+            j1939: is_j1939(dbc, id),
         })
     }
 
@@ -643,6 +689,59 @@ impl<'a> MessageInfo<'a> {
             AV::AttributeValueCharString(_) => 0usize, // TODO: parse as int?
         }
     }
+}
+
+/// The DBC marks the message as J1939: its `VFrameFormat`, or the file's
+/// default for it, names `J1939PG`. A number is an index into the names the
+/// `BA_DEF_` lists, which differ from file to file.
+fn is_j1939(dbc: &DBC, id: &MessageId) -> bool {
+    const NAME: &str = "VFrameFormat";
+    let names = vframe_format_names(dbc);
+    let is_j1939 = |v: &can_dbc::AttributeValue| {
+        use can_dbc::AttributeValue as AV;
+        let index = match v {
+            AV::AttributeValueCharString(s) => return s == "J1939PG",
+            AV::AttributeValueU64(x) => *x as usize,
+            AV::AttributeValueI64(x) => *x as usize,
+            AV::AttributeValueF64(x) => *x as usize,
+        };
+        names.get(index).is_some_and(|n| n == "J1939PG")
+    };
+    for attr in dbc.attribute_values().iter() {
+        use AttributeValuedForObjectType as AV;
+        if let AV::MessageDefinitionAttributeValue(aid, Some(av)) =
+            attr.attribute_value()
+            && aid == id
+            && attr.attribute_name() == NAME
+        {
+            return is_j1939(av);
+        }
+    }
+    dbc.attribute_defaults()
+        .iter()
+        .find(|d| d.attribute_name() == NAME)
+        .is_some_and(|d| is_j1939(d.attribute_value()))
+}
+
+/// The enum names of the `VFrameFormat` message attribute, in order.
+fn vframe_format_names(dbc: &DBC) -> Vec<String> {
+    for def in dbc.attribute_definitions().iter() {
+        // can_dbc keeps the definition as text: `"Name" ENUM "A","B"`.
+        let can_dbc::AttributeDefinition::Message(text) = def else {
+            continue;
+        };
+        let Some(rest) = text.trim().strip_prefix("\"VFrameFormat\"") else {
+            continue;
+        };
+        let Some(list) = rest.trim().strip_prefix("ENUM") else {
+            continue;
+        };
+        return list
+            .split(',')
+            .map(|n| n.trim().trim_matches('"').to_string())
+            .collect();
+    }
+    vec![]
 }
 
 /// Read and parse a DBC file, applying the normalizations this crate needs.
@@ -813,6 +912,7 @@ impl<'a> DeriveData<'a> {
             out.append_all(Self::gen_enum(table_name, vt.value_descriptions()));
         }
 
+        let mut any_checked = false;
         for (name, message) in self.messages.iter() {
             let m = self
                 .dbc
@@ -846,9 +946,16 @@ impl<'a> DeriveData<'a> {
             // build signal decoders and encoders
             let mut decoders = TokenStream::new();
             let mut encoders = TokenStream::new();
+            let mut checked = TokenStream::new();
             for info in infos.iter() {
                 decoders.append_all(info.gen_decoder());
                 encoders.append_all(info.gen_encoder());
+                if message.j1939
+                    && let Some(getter) = info.gen_checked()
+                {
+                    checked.append_all(getter);
+                    any_checked = true;
+                }
             }
             let cycle_time = if let Some(c) = message.cycle_time {
                 quote! {
@@ -891,6 +998,31 @@ impl<'a> DeriveData<'a> {
                         }
                         #encoders
                         true
+                    }
+
+                    #checked
+                }
+            });
+        }
+        if any_checked {
+            out.append_all(quote! {
+                /// Why a J1939 signal holds a status code and not a value.
+                #[allow(dead_code)]
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                pub enum SignalError {
+                    /// The sender has no value for the signal.
+                    NotAvailable,
+                    /// The sender reports an error for the signal.
+                    Error,
+                }
+
+                impl core::fmt::Display for SignalError {
+                    fn fmt(&self, f: &mut core::fmt::Formatter<'_>)
+                           -> core::fmt::Result {
+                        f.write_str(match self {
+                            SignalError::NotAvailable => "signal not available",
+                            SignalError::Error => "signal error indicator",
+                        })
                     }
                 }
             });
@@ -1040,5 +1172,51 @@ fn parse_attr(attrs: &[Attribute], name: &str) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dbc(text: &str) -> DBC {
+        let text = normalize_dbc(text);
+        match DBC::from_slice(text.as_bytes()) {
+            Ok(dbc) | Err(can_dbc::Error::Incomplete(dbc, _)) => dbc,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    const MESSAGES: &str = "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_: E\n\n\
+        BO_ 2147483748 A: 1 E\n SG_ S : 0|8@1+ (1,0) [0|0] \"\" E\n\n\
+        BO_ 2147483749 B: 1 E\n SG_ S : 0|8@1+ (1,0) [0|0] \"\" E\n\n";
+
+    fn ext(id: u32) -> MessageId {
+        MessageId::Extended(id & 0x1FFF_FFFF)
+    }
+
+    #[test]
+    fn an_index_is_read_against_this_files_names() {
+        // Index 3 is J1939PG in one file and StandardFD in another.
+        let fd = dbc(&format!(
+            "{MESSAGES}BA_DEF_ BO_ \"VFrameFormat\" ENUM \"Standard\",\"Extended\",\"Mixed\",\"StandardFD\";\n\
+             BA_DEF_DEF_ \"VFrameFormat\" \"Standard\";\n\
+             BA_ \"VFrameFormat\" BO_ 2147483748 3;\n"
+        ));
+        assert!(!is_j1939(&fd, &ext(2147483748)));
+        assert!(!is_j1939(&fd, &ext(2147483749)));
+
+        let j1939 = dbc(&format!(
+            "{MESSAGES}BA_DEF_ BO_ \"VFrameFormat\" ENUM \"StandardCAN\",\"ExtendedCAN\",\"reserved\",\"J1939PG\";\n\
+             BA_DEF_DEF_ \"VFrameFormat\" \"StandardCAN\";\n\
+             BA_ \"VFrameFormat\" BO_ 2147483748 3;\n"
+        ));
+        assert!(is_j1939(&j1939, &ext(2147483748)));
+        assert!(!is_j1939(&j1939, &ext(2147483749)));
+    }
+
+    #[test]
+    fn a_dbc_without_the_attribute_is_not_j1939() {
+        assert!(!is_j1939(&dbc(MESSAGES), &ext(2147483748)));
     }
 }
