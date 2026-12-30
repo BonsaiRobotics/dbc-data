@@ -1,0 +1,27 @@
+VERSION "j1939"
+
+NS_ :
+	BA_DEF_
+	BA_DEF_DEF_
+	BA_
+
+BS_:
+
+BU_: Ecu1
+
+BO_ 2566847616 J1939Mixed: 8 Ecu1
+ SG_ Unsigned8 : 0|8@1+ (1,0) [0|250] "" Vector__XXX
+ SG_ Scaled8 : 8|8@1+ (0.4,0) [0|100] "%" Vector__XXX
+ SG_ Unsigned16 : 16|16@1+ (1,0) [0|64255] "" Vector__XXX
+ SG_ Unsigned32 : 32|32@1+ (1,0) [0|4211081215] "" Vector__XXX
+
+BO_ 2566847744 J1939ByDefault: 2 Ecu1
+ SG_ Unsigned16 : 0|16@1+ (1,0) [0|64255] "" Vector__XXX
+
+BO_ 100 PlainCan: 2 Ecu1
+ SG_ Unsigned16 : 0|16@1+ (1,0) [0|65535] "" Vector__XXX
+
+BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","reserved","J1939PG";
+BA_DEF_DEF_ "VFrameFormat" "J1939PG";
+BA_ "VFrameFormat" BO_ 2566847616 3;
+BA_ "VFrameFormat" BO_ 100 0;
